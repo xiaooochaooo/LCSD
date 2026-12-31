@@ -1,0 +1,18 @@
+# Python 3.12. Install a matching torch/torchvision pair for your CUDA runtime first.
+# Server: torch 2.14.0+cu132, torchvision 0.29.0+cu132.
+torch>=2.6
+torchvision>=0.21
+transformers==4.57.6
+accelerate>=1.0,<2
+numpy>=1.26,<3
+tqdm>=4.66
+
+# Supervised baselines and DetectGPT (T5 infilling)
+scikit-learn>=1.4,<2
+timm>=1.0,<2
+sentencepiece>=0.2
+protobuf>=4.25
+
+# Attacks: download the NLTK punkt_tab resource separately.
+nltk>=3.9,<4
+jieba==0.42.1
