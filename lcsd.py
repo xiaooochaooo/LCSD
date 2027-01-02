@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
 import os
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -79,6 +81,30 @@ def binary_metrics(
         "auroc": float(auroc),
     }
 
+def layer_quantiles(output, rows):
+    data = [row["lcsd"] for row in rows]
+    if not data or any(x is None for x in data):
+        raise ValueError("Layer audit requires every document to be scored.")
+    z, sigma, w = (np.asarray([x[k] for x in data], dtype=np.float64)
+                   for k in ("z", "sigma", "layer_weights"))
+    first = data[0]["first_layer"]
+    if not all(x["first_layer"] == first for x in data) or not (
+            np.isfinite(z).all() and np.isfinite(sigma).all() and (sigma >= 0).all()):
+        raise ValueError("Invalid layer audit data.")
+    np.testing.assert_allclose(w.sum(1), 1., atol=1e-10, rtol=1e-8)
+    np.testing.assert_allclose((w*z).sum(1), [x["score"] for x in data],
+                               atol=1e-10, rtol=1e-8)
+    q = np.quantile(np.vstack([z.T, sigma.T]), [.01, .50, .99], axis=1).T
+    path = output.with_suffix(".quantiles.csv")
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["layer", "n", "Z_p01", "Z_p50", "Z_p99",
+                         "sigma_p01", "sigma_p50", "sigma_p99"])
+        for j, (a, b) in enumerate(zip(*np.split(q, 2))):
+            writer.writerow([first+j, len(data), *a, *b])
+    print(f"Saved {path}", flush=True)
+
+
 def merge_results(
     root: Path,
     output: Path,
@@ -116,6 +142,7 @@ def merge_results(
         dtype=np.float64,
     )
     metrics = {
+        "seed": args.seed,
         "method": "LCSD power match", "alpha": 3,
         "lambda": args.lam,
         "score_direction": "higher_is_more_machine",
@@ -129,6 +156,8 @@ def merge_results(
         "epsilon": args.epsilon,
         **binary_metrics(labels, scores),
     }
+    if args.layer_quantiles:
+        layer_quantiles(output, rows)
     metrics_path = output.with_suffix(".metrics.json")
     metrics_path.write_text(
         json.dumps(metrics, ensure_ascii=False, indent=2) + "\n",
@@ -139,6 +168,7 @@ def merge_results(
         path.unlink()
     for directory in root.glob("rank_*"):
         directory.rmdir()
+    (root / "seed.json").unlink(missing_ok=True)
     root.rmdir()
     if not any(root.parent.iterdir()):
         root.parent.rmdir()
@@ -153,6 +183,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--lambda", dest="lam", type=float, default=0.3)
     parser.add_argument("--sample-rounds", type=int, default=100)
+    parser.add_argument("--layer-quantiles", action="store_true",
+                        help="Save per-document Z and sample std and export layer quantiles.")
     parser.add_argument("--epsilon", type=float, default=1e-6)
     parser.add_argument("--token-chunk-size", type=int, default=32)
     parser.add_argument("--late-half", action="store_true", default=True, help=argparse.SUPPRESS)
@@ -225,6 +257,8 @@ def checkpoint_root(
         "lambda_sweep": False,  # Preserve existing checkpoint keys.
     }
     identity["late_half"] = True
+    if args.layer_quantiles:
+        identity["layer_quantiles"] = True
     digest = hashlib.sha256(
         json.dumps(identity, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
@@ -249,6 +283,7 @@ def lcsd_document(
     chunk_size: int,
     lam: float = 0.3,
     late_half: bool = True,
+    audit: bool = False,
 ) -> dict[str, Any] | None:
     if not late_half:
         raise ValueError("LCSD only scores the second half of the model.")
@@ -359,8 +394,11 @@ def lcsd_document(
     layer_weights /= layer_weights.sum()
     std, mean = torch.std_mean(ref, dim=1, unbiased=True)
     z = (weights @ token_logprob.double() - mean) / (std + epsilon)
-    return {"score": float(layer_weights @ z), "token_count": token_count,
-            "layer_weights": layer_weights.tolist()}
+    result = {"score": float(layer_weights @ z), "token_count": token_count,
+              "layer_weights": layer_weights.tolist()}
+    if audit:
+        result.update(first_layer=first+1, z=z.tolist(), sigma=std.tolist())
+    return result
 
 
 @record
@@ -380,6 +418,16 @@ def main() -> None:
 
     records = load_m4_records(args.data)
     root = checkpoint_root(args, world_size)
+    seed_file = root / "seed.json"
+    if rank == 0 and not seed_file.exists():
+        # Only old, partially completed runs predate the seed file.
+        seed = 20261125 if any(root.glob("rank_*/*.json")) else time.time_ns() % (2**63)
+        save_json_atomic(seed_file, {"seed": seed})
+    if distributed:
+        dist.barrier()
+    args.seed = json.loads(seed_file.read_text(encoding="utf-8"))["seed"]
+    if rank == 0:
+        print(f"Run seed: {args.seed}", flush=True)
     rank_dir = root / f"rank_{rank:03d}"
     rank_dir.mkdir(parents=True, exist_ok=True)
     pending = [i for i in range(rank, len(records), world_size)
@@ -403,7 +451,7 @@ def main() -> None:
             record_item = records[index]
             text = record_item["text"]
             label = record_item["label"]
-            torch.manual_seed(20261125 + index)
+            torch.manual_seed(args.seed + index)
             result = lcsd_document(
                 text,
                 tokenizer,
@@ -416,6 +464,7 @@ def main() -> None:
                 args.epsilon,
                 args.token_chunk_size,
                 lam=args.lam,
+                audit=args.layer_quantiles,
             )
             payload = {
                 "index": index,
